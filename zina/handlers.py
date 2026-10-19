@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import time
 from typing import Optional, Set
@@ -23,7 +24,7 @@ from aiogram.types import (
 
 from . import captcha, poster, protect, spam, texts
 from .config import Config
-from .storage import ChatSettings, Key, Memory, Pending, Storage
+from .storage import ChatSettings, Key, Memory, Pending, Review, Storage
 
 log = logging.getLogger("zina")
 router = Router()
@@ -133,9 +134,9 @@ def reply_target(message: Message) -> dict:
     return {"reply_parameters": ReplyParameters(message_id=target, allow_sending_without_reply=True)}
 
 
-def build_copies(message: Message, chat_id: int, header: str) -> list:
-    """Копия комментария от имени бота с подписью автора сверху."""
-    where = reply_target(message)
+def build_copies(message: Message, chat_id: int, header: str, where: Optional[dict] = None) -> list:
+    """Копия комментария от имени бота с подписью автора сверху. where — куда отвечать (по умолчанию в ту же ветку)."""
+    where = reply_target(message) if where is None else where
     copy = message.send_copy(chat_id, parse_mode=ParseMode.HTML, **where)
     body_len = len(message.text or message.caption or "")
     if isinstance(copy, SendMessage) and body_len + len(header) < TEXT_LIMIT:
@@ -244,22 +245,114 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
     if answer == pending.correct and not too_fast:
         mem.verify(key)
         mem.stat(chat_id).passed += 1
-        held = pending.messages
+        held, links = pending.messages, []
         if settings.probation:
             mem.start_probation(key, PROBATION_SECONDS)
-            held = [m for m in held if not protect.has_link(m)]
+            held = [m for m in pending.messages if not protect.has_link(m)]
+            links = [m for m in pending.messages if protect.has_link(m)]
         await safe_delete(bot, chat_id, cb.message.message_id)
         published = await republish(bot, chat_id, cb.from_user, held)
-        if len(held) < len(pending.messages):
-            reply = texts.PASSED_NO_LINKS
+        if links:
+            reply = texts.PASSED_REVIEW
         else:
             reply = texts.PASSED if published else texts.PASSED_RESEND
         await cb.answer(reply, show_alert=True)
+        if links:
+            await hold_for_review(bot, mem, chat_id, cb.message.chat.title, cb.from_user, links)
     else:
         mem.stat(chat_id).failed += 1
         await cb.answer(texts.failed(cfg.fail_ban_minutes), show_alert=True)
         await safe_delete(bot, chat_id, cb.message.message_id)
         await punish(bot, cfg, mem, chat_id, user_id, cb.from_user.first_name)
+
+
+# ---------- модерация: ссылки новичков ----------
+
+def review_markup(review_id: str, in_chat: bool) -> InlineKeyboardMarkup:
+    row = [
+        InlineKeyboardButton(text="✅ Пустить", callback_data=f"m:ok:{review_id}"),
+        InlineKeyboardButton(text="🚫 В бан", callback_data=f"m:ban:{review_id}"),
+    ]
+    if in_chat:  # в чате текст не показываем всем — только админу во всплывающем окне
+        row.insert(0, InlineKeyboardButton(text="👁 Показать", callback_data=f"m:show:{review_id}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+async def hold_for_review(
+    bot: Bot, mem: Memory, chat_id: int, chat_title: Optional[str], user: User, messages: list
+) -> None:
+    """Сообщения уже удалены из чата. Показываем их админам в личке: пустить или в бан."""
+    if mem.review_for((chat_id, user.id)):
+        return  # уже ждёт решения — новые ссылки просто убираем, админов не заваливаем
+    review = Review(chat_id, user, messages)
+    review_id = mem.add_review(review)
+    review.text = texts.REVIEW.format(mention=user.mention_html(), chat=html.escape(chat_title or "чат"))
+    header = texts.REPOST_HEADER.format(mention=user.mention_html())
+
+    for admin_id in await get_admins(bot, mem, chat_id):
+        try:
+            for message in messages:
+                for method in build_copies(message, admin_id, header, where={}):
+                    await bot(method)
+            card = await bot.send_message(admin_id, review.text, reply_markup=review_markup(review_id, False))
+        except (TelegramAPIError, TypeError):
+            continue  # админ не нажимал «Старт» у Зины (или это бот) — написать ему нельзя
+        review.cards.append((admin_id, card.message_id))
+
+    if not review.cards:  # ни одному админу не написать — карточка в чат, под тот же пост
+        review.text = texts.REVIEW_IN_CHAT.format(mention=user.mention_html())
+        try:
+            card = await bot.send_message(
+                chat_id, review.text, reply_markup=review_markup(review_id, True), **reply_target(messages[0])
+            )
+            review.cards.append((chat_id, card.message_id))
+        except TelegramAPIError as e:
+            log.warning("Не удалось отправить карточку модерации: %s", e.message)
+
+
+@router.callback_query(F.data.startswith("m:"))
+async def on_review(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
+    try:
+        _, action, review_id = cb.data.split(":")
+    except ValueError:
+        await cb.answer()
+        return
+    review = mem.reviews.get(review_id)
+    if review is None:
+        await cb.answer(texts.REVIEW_GONE, show_alert=True)
+        return
+    if cb.from_user.id not in await get_admins(bot, mem, review.chat_id):
+        await cb.answer(texts.REVIEW_ADMINS_ONLY, show_alert=True)
+        return
+    if action == "show":
+        shown = "\n\n".join(text_of(m) or "[без текста]" for m in review.messages)
+        await cb.answer(shown[:200], show_alert=True)
+        return
+    if action not in ("ok", "ban"):
+        await cb.answer()
+        return
+
+    del mem.reviews[review_id]
+    key = (review.chat_id, review.user.id)
+    admin = html.escape(cb.from_user.first_name)
+    if action == "ok":
+        mem.verify(key)
+        mem.probation.pop(key, None)  # админ поручился — дальше ссылки можно
+        published = await republish(bot, review.chat_id, review.user, review.messages)
+        verdict = texts.REVIEW_APPROVED if published else texts.REVIEW_APPROVED_RESEND
+        await cb.answer("Пустила 🙂" if published else "Пустила, но опубликовать не вышло.")
+    else:
+        mem.stat(review.chat_id).failed += 1
+        await ban_forever(bot, mem, review.chat_id, review.user.id, review.user.first_name)
+        verdict = texts.REVIEW_BANNED
+        await cb.answer("Выгнала 🧹")
+    for chat_id, message_id in review.cards:
+        try:
+            await bot.edit_message_text(
+                f"{review.text}\n\n{verdict.format(admin=admin)}", chat_id=chat_id, message_id=message_id
+            )
+        except TelegramAPIError:
+            pass
 
 
 # ---------- команды админов в группе ----------
@@ -481,13 +574,16 @@ async def check_message(
 
     if mem.is_verified(key):
         on_probation = settings.probation and mem.on_probation(key)
-        if not (is_spam or (on_probation and protect.has_link(message))):
+        link = on_probation and protect.has_link(message)
+        if not (is_spam or link):
             return
         if await safe_delete(bot, chat_id, message.message_id):
             stats.deleted += 1
-        if on_probation:  # только что прошёл капчу и сразу шлёт ссылки или спам — бот
+        if is_spam and on_probation:  # только что прошёл капчу и сразу шлёт спам — бот
             stats.failed += 1
             await ban_forever(bot, mem, chat_id, user.id, user.first_name)
+        elif link:  # ссылка от новичка: решают админы
+            await hold_for_review(bot, mem, chat_id, message.chat.title, user, [message])
         return
 
     # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.

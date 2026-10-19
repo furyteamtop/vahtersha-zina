@@ -7,13 +7,15 @@
 Никаких данных о пользователях и сообщениях здесь нет.
 
 Всё про пользователей (кто прошёл проверку, кто сейчас проходит и его
-комментарий, ждущий проверки, черновик поста) живёт только в оперативной
-памяти и исчезает после ответа на вопрос / публикации или при перезапуске бота.
+комментарий, ждущий проверки, комментарий со ссылкой на модерации, черновик
+поста) живёт только в оперативной памяти и исчезает после ответа на вопрос /
+решения админа / публикации или при перезапуске бота.
 """
 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import sqlite3
 import time
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
-    from aiogram.types import Message
+    from aiogram.types import Message, User
 
 Key = Tuple[int, int]  # (chat_id, user_id)
 
@@ -145,6 +147,17 @@ class Pending:
 
 
 @dataclass
+class Review:
+    """Комментарий новичка со ссылкой, ждущий решения админа. Только в памяти."""
+
+    chat_id: int
+    user: "User"
+    messages: List["Message"]
+    text: str = ""  # текст карточки для админов
+    cards: List[Tuple[int, int]] = field(default_factory=list)  # (чат, сообщение) карточек с кнопками
+
+
+@dataclass
 class Album:
     items: List["Message"] = field(default_factory=list)
     done: bool = False
@@ -167,6 +180,8 @@ class Memory:
     def __init__(self) -> None:
         self.verified: Dict[Key, None] = {}  # dict как упорядоченное множество
         self.probation: Dict[Key, float] = {}  # прошёл проверку недавно: до какого времени испытательный срок
+        self.reviews: Dict[str, Review] = {}  # комментарии со ссылками на модерации
+        self._review_ids = itertools.count(1)
         self.pending: Dict[Key, Pending] = {}
         self.stats: Dict[int, ChatStats] = {}
         # кого Зина забанила: chat_id -> {user_id: (имя, до какого времени или None)}. Только для /unban.
@@ -221,6 +236,16 @@ class Memory:
             return False
         return True
 
+    def add_review(self, review: Review) -> str:
+        review_id = str(next(self._review_ids))
+        self.reviews[review_id] = review
+        for old in list(self.reviews)[:-500]:
+            del self.reviews[old]
+        return review_id
+
+    def review_for(self, key: Key) -> Optional[Review]:
+        return next((r for r in self.reviews.values() if (r.chat_id, r.user.id) == key), None)
+
     def record_ban(self, chat_id: int, user_id: int, name: str, until: Optional[int]) -> None:
         bans = self.bans.setdefault(chat_id, {})
         bans.pop(user_id, None)
@@ -263,6 +288,8 @@ class Memory:
             del self.verified[key]
         for key in [k for k in self.probation if k[0] == chat_id]:
             del self.probation[key]
+        for review_id in [i for i, r in self.reviews.items() if r.chat_id == chat_id]:
+            del self.reviews[review_id]
         for key in [k for k in self.pending if k[0] == chat_id]:
             p = self.pending.pop(key)
             if p.task:

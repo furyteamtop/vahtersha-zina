@@ -10,6 +10,7 @@ from unittest import mock
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
+from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import (
     AnswerCallbackQuery,
     BanChatMember,
@@ -44,6 +45,7 @@ class FakeSession(BaseSession):
         self.calls = []
         self._ids = itertools.count(1000)
         self.bios = {}  # user_id -> био в профиле
+        self.blocked = set()  # кому бот не может написать (не нажимал «Старт»)
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
@@ -56,6 +58,8 @@ class FakeSession(BaseSession):
         if isinstance(method, GetChatMember):
             return SimpleNamespace(status="administrator", can_delete_messages=True, can_restrict_members=True)
         if isinstance(method, SendMessage):
+            if method.chat_id in self.blocked:
+                raise TelegramForbiddenError(method=method, message="Forbidden: bot can't initiate conversation")
             return Message.model_validate(
                 {"message_id": next(self._ids), "date": int(time.time()),
                  "chat": {"id": method.chat_id, "type": "supergroup"}, "text": method.text}
@@ -327,26 +331,78 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
         self.assertTrue(self.mem.is_verified((GROUP, USER)))
 
-    async def test_link_on_probation_bans(self):
+    def dm(self, chat_id=ADMIN):
+        return [m for m in self.session.of(SendMessage) if m.chat_id == chat_id]
+
+    async def test_link_on_probation_goes_to_admin(self):
         await self.pass_captcha()
         await self.feed(comment("Нормальный комментарий"))
+        deleted = len(self.session.of(DeleteMessage))
+        await self.feed(comment("смотри t.me/my_channel",
+                                entities=[{"type": "url", "offset": 7, "length": 15}]))
+        self.assertEqual(len(self.session.of(DeleteMessage)), deleted + 1)
         self.assertEqual(self.session.of(BanChatMember), [])
-        await self.feed(comment("смотри t.me/hot_channel",
-                                entities=[{"type": "url", "offset": 7, "length": 16}]))
+        copy, card = self.dm()
+        self.assertIn("t.me/my_channel", copy.text)
+        self.assertIn("Пускаем", card.text)
+        self.assertEqual([b.text for b in card.reply_markup.inline_keyboard[0]], ["✅ Пустить", "🚫 В бан"])
+
+        # вторая ссылка, пока админ думает, — убирается без новой карточки
+        await self.feed(comment("ещё t.me/my_channel", entities=[{"type": "url", "offset": 4, "length": 15}]))
+        self.assertEqual(len(self.dm()), 2)
+
+        ban = card.reply_markup.inline_keyboard[0][1].callback_data
+        await self.feed(press(USER, ban, 555))  # не админ
+        self.assertEqual(self.session.of(BanChatMember), [])
+        await self.feed(press(ADMIN, ban, 555))
         bans = self.session.of(BanChatMember)
         self.assertEqual(len(bans), 1)
         self.assertIsNone(bans[0].until_date)
         self.assertFalse(self.mem.is_verified((GROUP, USER)))
+        self.assertIn("в бан", self.session.of(EditMessageText)[-1].text)
+        self.assertEqual(self.mem.reviews, {})
 
-    async def test_mention_and_forward_on_probation_ban(self):
+    async def test_admin_approves_link(self):
         await self.pass_captcha()
-        await self.feed(comment("заходи @hot_channel", entities=[{"type": "mention", "offset": 7, "length": 12}]))
+        await self.feed(comment("заходи @my_channel", entities=[{"type": "mention", "offset": 7, "length": 11}]))
+        card = self.dm()[-1]
+        before = len(self.reposts())
+        await self.feed(press(ADMIN, card.reply_markup.inline_keyboard[0][0].callback_data, 555))
+        posts = self.reposts()[before:]
+        posts = [m for m in posts if m.chat_id == GROUP]
+        self.assertEqual(len(posts), 1)
+        self.assertIn("@my_channel", posts[0].text)
+        self.assertEqual(posts[0].reply_parameters.message_id, THREAD_ROOT)
+        self.assertEqual(self.session.of(BanChatMember), [])
+        self.assertFalse(self.mem.on_probation((GROUP, USER)))  # админ поручился
+        self.assertIn("пустить", self.session.of(EditMessageText)[-1].text)
+
+        # повторное нажатие — уже решено
+        await self.feed(press(ADMIN, card.reply_markup.inline_keyboard[0][0].callback_data, 555))
+        self.assertIn("решили", self.session.of(AnswerCallbackQuery)[-1].text)
+
+    async def test_review_card_in_chat_when_admin_unreachable(self):
+        self.session.blocked.add(ADMIN)
+        await self.pass_captcha()
+        await self.feed(comment("смотри t.me/my_channel", entities=[{"type": "url", "offset": 7, "length": 15}]))
+        card = [m for m in self.session.of(SendMessage) if m.chat_id == GROUP][-1]
+        self.assertNotIn("t.me", card.text)  # всем в чате ссылку не показываем
+        self.assertEqual(card.reply_parameters.message_id, THREAD_ROOT)
+        show = card.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(press(ADMIN, show, 555))
+        self.assertIn("t.me/my_channel", self.session.of(AnswerCallbackQuery)[-1].text)
+        self.assertEqual(self.session.of(BanChatMember), [])
+
+    async def test_spam_on_probation_bans(self):
+        await self.pass_captcha()
+        await self.feed(comment("пиши мне в лс"))
         self.assertEqual(len(self.session.of(BanChatMember)), 1)
+        self.assertEqual(self.dm(), [])
 
     async def test_hidden_link_text_on_probation(self):
         await self.pass_captcha()
-        await self.feed(comment("тут 𝐭.𝐦𝐞/𝐱𝐱𝐱 всё"))  # без entity, жирными буквами
-        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+        await self.feed(comment("тут 𝐭.𝐦𝐞/𝐤𝐚𝐧𝐚𝐥 всё"))  # без entity, жирными буквами
+        self.assertEqual(len(self.dm()), 2)
 
     async def test_link_allowed_after_probation(self):
         await self.pass_captcha()
@@ -360,10 +416,12 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(comment("и просто текст"))
         p = self.captcha()
         await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
-        posts = self.reposts()
+        posts = [m for m in self.reposts() if m.chat_id == GROUP]
         self.assertEqual(len(posts), 1)
         self.assertIn("и просто текст", posts[0].text)
-        self.assertIn("ссылки", self.session.of(AnswerCallbackQuery)[-1].text)
+        self.assertIn("админам", self.session.of(AnswerCallbackQuery)[-1].text)
+        copy, card = self.dm()
+        self.assertIn("https://x.com/abc", copy.text)
 
     async def test_cas_spammer_is_banned_without_captcha(self):
         self.cas_banned.return_value = True
