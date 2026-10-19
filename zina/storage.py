@@ -1,7 +1,8 @@
 """Хранилище.
 
 На диск пишутся ТОЛЬКО настройки, которые админ поменял сам:
-- для группы: id, список стоп-слов и флаг «удалять комментарии от имени каналов»;
+- для группы: id, список стоп-слов, флаг «удалять комментарии от имени каналов»
+  и переключатели защиты;
 - для канала: id, подпись к постам, кнопки-ссылки и флаг автоподписи.
 Никаких данных о пользователях и сообщениях здесь нет.
 
@@ -30,6 +31,14 @@ Key = Tuple[int, int]  # (chat_id, user_id)
 class ChatSettings:
     words: List[str] = field(default_factory=list)
     block_channels: bool = True
+    # защита (меню «🛡 Защита» в /zina)
+    probation: bool = True  # испытательный срок: новичкам сутки нельзя ссылки, @упоминания и пересылки
+    speed: bool = True  # слишком быстрый ответ на капчу — это бот
+    cas: bool = True  # сверка с общей базой спамеров CAS
+    profile: bool = True  # проверка био, личного канала и юзернейма
+
+
+GUARD_FIELDS = ("probation", "speed", "cas", "profile")
 
 
 Buttons = List[List[Dict[str, str]]]  # ряды кнопок: [[{"text": ..., "url": ...}, ...], ...]
@@ -53,6 +62,10 @@ class Storage:
             " words TEXT NOT NULL DEFAULT '[]',"
             " block_channels INTEGER NOT NULL DEFAULT 1)"
         )
+        try:
+            self._db.execute("ALTER TABLE chats ADD COLUMN guard TEXT NOT NULL DEFAULT '{}'")
+        except sqlite3.OperationalError:
+            pass
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS channels ("
             " chat_id INTEGER PRIMARY KEY,"
@@ -95,18 +108,23 @@ class Storage:
     def get(self, chat_id: int) -> ChatSettings:
         if chat_id not in self._cache:
             row = self._db.execute(
-                "SELECT words, block_channels FROM chats WHERE chat_id = ?", (chat_id,)
+                "SELECT words, block_channels, guard FROM chats WHERE chat_id = ?", (chat_id,)
             ).fetchone()
-            self._cache[chat_id] = (
-                ChatSettings(json.loads(row[0]), bool(row[1])) if row else ChatSettings()
-            )
+            settings = ChatSettings()
+            if row:
+                settings.words, settings.block_channels = json.loads(row[0]), bool(row[1])
+                for name, value in json.loads(row[2]).items():
+                    if name in GUARD_FIELDS:
+                        setattr(settings, name, bool(value))
+            self._cache[chat_id] = settings
         return self._cache[chat_id]
 
     def save(self, chat_id: int, settings: ChatSettings) -> None:
         self._cache[chat_id] = settings
         self._db.execute(
-            "INSERT OR REPLACE INTO chats (chat_id, words, block_channels) VALUES (?, ?, ?)",
-            (chat_id, json.dumps(settings.words, ensure_ascii=False), int(settings.block_channels)),
+            "INSERT OR REPLACE INTO chats (chat_id, words, block_channels, guard) VALUES (?, ?, ?, ?)",
+            (chat_id, json.dumps(settings.words, ensure_ascii=False), int(settings.block_channels),
+             json.dumps({name: getattr(settings, name) for name in GUARD_FIELDS})),
         )
         self._db.commit()
 
@@ -118,8 +136,9 @@ class Storage:
 
 @dataclass
 class Pending:
-    correct: int
+    correct: int = -1  # -1 — вопрос ещё не задан: идут проверки CAS и профиля
     message_id: Optional[int] = None
+    sent_at: float = 0.0  # когда вопрос появился в чате (time.monotonic)
     task: Optional[asyncio.Task] = None
     # Комментарии новичка, ждущие проверки. Только в памяти: после ответа или таймаута стираются.
     messages: List["Message"] = field(default_factory=list)
@@ -147,6 +166,7 @@ class Memory:
 
     def __init__(self) -> None:
         self.verified: Dict[Key, None] = {}  # dict как упорядоченное множество
+        self.probation: Dict[Key, float] = {}  # прошёл проверку недавно: до какого времени испытательный срок
         self.pending: Dict[Key, Pending] = {}
         self.stats: Dict[int, ChatStats] = {}
         # кого Зина забанила: chat_id -> {user_id: (имя, до какого времени или None)}. Только для /unban.
@@ -180,6 +200,26 @@ class Memory:
         if len(self.verified) > self.VERIFIED_LIMIT:
             for old in list(self.verified)[: self.VERIFIED_LIMIT // 10]:
                 del self.verified[old]
+
+    def unverify(self, key: Key) -> None:
+        self.verified.pop(key, None)
+        self.probation.pop(key, None)
+
+    def start_probation(self, key: Key, seconds: int) -> None:
+        now = time.time()
+        if len(self.probation) > 10_000:
+            for old in [k for k, until in self.probation.items() if until <= now]:
+                del self.probation[old]
+        self.probation[key] = now + seconds
+
+    def on_probation(self, key: Key) -> bool:
+        until = self.probation.get(key)
+        if until is None:
+            return False
+        if until <= time.time():
+            del self.probation[key]
+            return False
+        return True
 
     def record_ban(self, chat_id: int, user_id: int, name: str, until: Optional[int]) -> None:
         bans = self.bans.setdefault(chat_id, {})
@@ -221,6 +261,8 @@ class Memory:
     def forget_chat(self, chat_id: int) -> None:
         for key in [k for k in self.verified if k[0] == chat_id]:
             del self.verified[key]
+        for key in [k for k in self.probation if k[0] == chat_id]:
+            del self.probation[key]
         for key in [k for k in self.pending if k[0] == chat_id]:
             p = self.pending.pop(key)
             if p.task:

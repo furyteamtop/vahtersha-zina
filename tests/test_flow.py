@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
@@ -13,8 +14,10 @@ from aiogram.methods import (
     AnswerCallbackQuery,
     BanChatMember,
     DeleteMessage,
+    EditMessageText,
     GetChat,
     GetChatAdministrators,
+    GetChatMember,
     SendMessage,
     SendPhoto,
     SendSticker,
@@ -22,6 +25,7 @@ from aiogram.methods import (
 )
 from aiogram.types import Message, Update
 
+from zina import protect
 from zina.config import Config
 from zina.handlers import router
 from zina.storage import Memory, Storage
@@ -39,13 +43,18 @@ class FakeSession(BaseSession):
         super().__init__()
         self.calls = []
         self._ids = itertools.count(1000)
+        self.bios = {}  # user_id -> био в профиле
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
         if isinstance(method, GetChatAdministrators):
             return [SimpleNamespace(user=SimpleNamespace(id=ADMIN))]
         if isinstance(method, GetChat):
+            if method.chat_id > 0:  # профиль пользователя
+                return SimpleNamespace(bio=self.bios.get(method.chat_id), personal_chat=None)
             return SimpleNamespace(linked_chat_id=CHANNEL)
+        if isinstance(method, GetChatMember):
+            return SimpleNamespace(status="administrator", can_delete_messages=True, can_restrict_members=True)
         if isinstance(method, SendMessage):
             return Message.model_validate(
                 {"message_id": next(self._ids), "date": int(time.time()),
@@ -110,10 +119,14 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.cfg = Config(token="x", captcha_timeout=60, fail_ban_minutes=15, db_path="")
         self.dp = Dispatcher(cfg=self.cfg, mem=self.mem, store=Storage(f"{self.tmp.name}/z.db"))
         self.dp.include_router(router)
+        self.cas = mock.patch.object(protect, "cas_banned", mock.AsyncMock(return_value=False))
+        self.cas_banned = self.cas.start()
 
     async def asyncTearDown(self):
+        self.cas.stop()
         for p in self.mem.pending.values():
-            p.task.cancel()
+            if p.task:
+                p.task.cancel()
         router._parent_router = None  # чтобы следующий тест мог подключить router заново
         self.tmp.cleanup()
 
@@ -121,7 +134,15 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.dp.feed_update(self.bot, update)
 
     def captcha(self):
-        return self.mem.pending[(GROUP, USER)]
+        p = self.mem.pending[(GROUP, USER)]
+        p.sent_at -= 10  # будто человек читал вопрос 10 секунд
+        return p
+
+    async def pass_captcha(self):
+        await self.feed(comment("Привет"))
+        p = self.captcha()
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+        self.assertTrue(self.mem.is_verified((GROUP, USER)))
 
     async def test_newcomer_gets_captcha_and_passes(self):
         await self.feed(comment("Привет всем"))
@@ -285,6 +306,106 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         p = self.captcha()
         await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
         self.assertTrue(self.session.of(AnswerCallbackQuery))
+
+
+    # ---------- защита ----------
+
+    async def test_too_fast_answer_fails(self):
+        await self.feed(comment("Привет"))
+        p = self.mem.pending[(GROUP, USER)]  # без «чтения» — ответ мгновенный
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+        self.assertFalse(self.mem.is_verified((GROUP, USER)))
+        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+
+    async def test_fast_answer_ok_when_disabled(self):
+        store = self.dp["store"]
+        s = store.get(GROUP)
+        s.speed = False
+        store.save(GROUP, s)
+        await self.feed(comment("Привет"))
+        p = self.mem.pending[(GROUP, USER)]
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+        self.assertTrue(self.mem.is_verified((GROUP, USER)))
+
+    async def test_link_on_probation_bans(self):
+        await self.pass_captcha()
+        await self.feed(comment("Нормальный комментарий"))
+        self.assertEqual(self.session.of(BanChatMember), [])
+        await self.feed(comment("смотри t.me/hot_channel",
+                                entities=[{"type": "url", "offset": 7, "length": 16}]))
+        bans = self.session.of(BanChatMember)
+        self.assertEqual(len(bans), 1)
+        self.assertIsNone(bans[0].until_date)
+        self.assertFalse(self.mem.is_verified((GROUP, USER)))
+
+    async def test_mention_and_forward_on_probation_ban(self):
+        await self.pass_captcha()
+        await self.feed(comment("заходи @hot_channel", entities=[{"type": "mention", "offset": 7, "length": 12}]))
+        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+
+    async def test_hidden_link_text_on_probation(self):
+        await self.pass_captcha()
+        await self.feed(comment("тут 𝐭.𝐦𝐞/𝐱𝐱𝐱 всё"))  # без entity, жирными буквами
+        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+
+    async def test_link_allowed_after_probation(self):
+        await self.pass_captcha()
+        self.mem.probation[(GROUP, USER)] = time.time() - 1
+        await self.feed(comment("https://example.com", entities=[{"type": "url", "offset": 0, "length": 19}]))
+        self.assertEqual(self.session.of(BanChatMember), [])
+
+    async def test_link_in_held_comment_is_not_published(self):
+        await self.feed(comment("глянь тут: https://x.com/abc",
+                                entities=[{"type": "url", "offset": 11, "length": 17}]))
+        await self.feed(comment("и просто текст"))
+        p = self.captcha()
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+        posts = self.reposts()
+        self.assertEqual(len(posts), 1)
+        self.assertIn("и просто текст", posts[0].text)
+        self.assertIn("ссылки", self.session.of(AnswerCallbackQuery)[-1].text)
+
+    async def test_cas_spammer_is_banned_without_captcha(self):
+        self.cas_banned.return_value = True
+        await self.feed(comment("Привет"))
+        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+        self.assertNotIn((GROUP, USER), self.mem.pending)
+        self.assertEqual(self.session.of(SendMessage), [])
+
+    async def test_cas_disabled(self):
+        self.cas_banned.return_value = True
+        store = self.dp["store"]
+        s = store.get(GROUP)
+        s.cas = False
+        store.save(GROUP, s)
+        await self.feed(comment("Привет"))
+        self.assertEqual(self.session.of(BanChatMember), [])
+        self.cas_banned.assert_not_called()
+
+    async def test_spam_bio_is_banned(self):
+        self.session.bios[USER] = "🔞 Мои горячие фото в канале"
+        await self.feed(comment("Привет"))
+        self.assertEqual(len(self.session.of(BanChatMember)), 1)
+        self.assertEqual(self.session.of(SendMessage), [])
+
+    async def test_guard_menu_toggles(self):
+        await self.feed(comment("/zina", user_id=ADMIN))
+        status = self.session.of(SendMessage)[-1]
+        self.assertEqual(status.reply_markup.inline_keyboard[0][0].callback_data, "g:menu")
+
+        await self.feed(press(USER, "g:t:cas", 555))  # не админ
+        self.assertTrue(self.dp["store"].get(GROUP).cas)
+
+        await self.feed(press(ADMIN, "g:menu", 555))
+        menu = self.session.of(EditMessageText)[-1]
+        self.assertIn("Защита", menu.text)
+        await self.feed(press(ADMIN, "g:t:cas", 555))
+        self.assertFalse(self.dp["store"].get(GROUP).cas)
+        button = self.session.of(EditMessageText)[-1].reply_markup.inline_keyboard[2][0]
+        self.assertTrue(button.text.startswith("⬜️"))
+
+        # настройка пережила перезапуск
+        self.assertFalse(Storage(f"{self.tmp.name}/z.db").get(GROUP).cas)
 
 
 if __name__ == "__main__":

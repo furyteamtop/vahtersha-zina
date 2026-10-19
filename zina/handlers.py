@@ -21,9 +21,9 @@ from aiogram.types import (
     User,
 )
 
-from . import captcha, poster, spam, texts
+from . import captcha, poster, protect, spam, texts
 from .config import Config
-from .storage import Key, Memory, Pending, Storage
+from .storage import ChatSettings, Key, Memory, Pending, Storage
 
 log = logging.getLogger("zina")
 router = Router()
@@ -32,6 +32,8 @@ GROUPS = F.chat.type.in_({ChatType.GROUP, ChatType.SUPERGROUP})
 TELEGRAM_SERVICE_ID = 777000  # «Telegram»: автопересылка постов канала в обсуждение
 MAX_HELD_MESSAGES = 10  # сколько комментариев новичка держим до проверки (альбом — до 10 штук)
 TEXT_LIMIT, CAPTION_LIMIT = 4096, 1024
+PROBATION_SECONDS = 24 * 3600  # испытательный срок после капчи: без ссылок, @упоминаний и пересылок
+MIN_ANSWER_SECONDS = 2.0  # быстрее человек не успеет прочитать вопрос — отвечает бот
 
 
 # ---------- вспомогательное ----------
@@ -97,6 +99,7 @@ async def punish(bot: Bot, cfg: Config, mem: Memory, chat_id: int, user_id: int,
 
 
 async def ban_forever(bot: Bot, mem: Memory, chat_id: int, user_id: int, name: str) -> None:
+    mem.unverify((chat_id, user_id))
     try:
         await bot.ban_chat_member(chat_id, user_id, revoke_messages=True)
         mem.record_ban(chat_id, user_id, name, None)
@@ -171,11 +174,10 @@ async def expire_captcha(bot: Bot, cfg: Config, mem: Memory, key: Key) -> None:
     await punish(bot, cfg, mem, chat_id, user_id, name)
 
 
-async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key: Key) -> None:
+async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key: Key, pending: Pending) -> None:
     user = message.from_user
     challenge = captcha.generate()
-    pending = Pending(correct=challenge.correct, messages=[message])
-    mem.pending[key] = pending
+    pending.correct = challenge.correct
 
     buttons = [
         InlineKeyboardButton(text=option, callback_data=f"z:{user.id}:{i}")
@@ -208,11 +210,12 @@ async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key
         mem.pending.pop(key, None)
         return
     pending.message_id = sent.message_id
+    pending.sent_at = time.monotonic()
     pending.task = asyncio.create_task(expire_captcha(bot, cfg, mem, key))
 
 
 @router.callback_query(F.data.startswith("z:"))
-async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memory) -> None:
+async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memory, store: Storage) -> None:
     try:
         _, uid, idx = cb.data.split(":")
         user_id, answer = int(uid), int(idx)
@@ -236,12 +239,22 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
     if pending.task:
         pending.task.cancel()
 
-    if answer == pending.correct:
+    settings = store.get(chat_id)
+    too_fast = settings.speed and time.monotonic() - pending.sent_at < MIN_ANSWER_SECONDS
+    if answer == pending.correct and not too_fast:
         mem.verify(key)
         mem.stat(chat_id).passed += 1
+        held = pending.messages
+        if settings.probation:
+            mem.start_probation(key, PROBATION_SECONDS)
+            held = [m for m in held if not protect.has_link(m)]
         await safe_delete(bot, chat_id, cb.message.message_id)
-        published = await republish(bot, chat_id, cb.from_user, pending.messages)
-        await cb.answer(texts.PASSED if published else texts.PASSED_RESEND, show_alert=True)
+        published = await republish(bot, chat_id, cb.from_user, held)
+        if len(held) < len(pending.messages):
+            reply = texts.PASSED_NO_LINKS
+        else:
+            reply = texts.PASSED if published else texts.PASSED_RESEND
+        await cb.answer(reply, show_alert=True)
     else:
         mem.stat(chat_id).failed += 1
         await cb.answer(texts.failed(cfg.fail_ban_minutes), show_alert=True)
@@ -251,12 +264,11 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
 # ---------- команды админов в группе ----------
 
-@router.message(GROUPS, Command("zina", "start", "help"), IsAdmin())
-async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) -> None:
-    s = store.get(message.chat.id)
-    st = mem.stat(message.chat.id)
+async def status_view(bot: Bot, mem: Memory, store: Storage, chat_id: int):
+    s = store.get(chat_id)
+    st = mem.stat(chat_id)
     try:
-        me = await bot.get_chat_member(message.chat.id, bot.id)
+        me = await bot.get_chat_member(chat_id, bot.id)
         rights_ok = me.status == ChatMemberStatus.CREATOR or (
             me.status == ChatMemberStatus.ADMINISTRATOR
             and me.can_delete_messages
@@ -264,16 +276,70 @@ async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) ->
         )
     except TelegramAPIError:
         rights_ok = False
-    await message.reply(
-        texts.STATUS.format(
-            rights="✅ всё в порядке" if rights_ok else "❌ " + texts.NEED_RIGHTS,
-            channels="удаляю" if s.block_channels else "пропускаю (но проверяю на спам)",
-            words=len(s.words),
-            deleted=st.deleted,
-            passed=st.passed,
-            failed=st.failed,
-        )
+    text = texts.STATUS.format(
+        rights="✅ всё в порядке" if rights_ok else "❌ " + texts.NEED_RIGHTS,
+        guard=", ".join(label for name, label, _ in GUARD_OPTIONS if getattr(s, name)) or "только капча",
+        words=len(s.words),
+        deleted=st.deleted,
+        passed=st.passed,
+        failed=st.failed,
     )
+    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛡 Защита", callback_data="g:menu")]])
+    return text, markup
+
+
+@router.message(GROUPS, Command("zina", "start", "help"), IsAdmin())
+async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) -> None:
+    text, markup = await status_view(bot, mem, store, message.chat.id)
+    await message.reply(text, reply_markup=markup)
+
+
+# поле ChatSettings, короткое название, кнопка
+GUARD_OPTIONS = [
+    ("probation", "испытательный срок", "Сутки без ссылок"),
+    ("speed", "быстрый ответ", "Быстрый ответ = бот"),
+    ("cas", "база CAS", "База спамеров CAS"),
+    ("profile", "профиль", "Проверка профиля"),
+    ("block_channels", "чужие каналы", "Не пускать чужие каналы"),
+]
+
+
+def guard_view(s: ChatSettings):
+    rows = [
+        [InlineKeyboardButton(text=f"{'✅' if getattr(s, name) else '⬜️'} {button}", callback_data=f"g:t:{name}")]
+        for name, _, button in GUARD_OPTIONS
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="g:back")])
+    return texts.GUARD_MENU.format(seconds=round(MIN_ANSWER_SECONDS)), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data.startswith("g:"))
+async def on_guard_menu(cb: CallbackQuery, bot: Bot, mem: Memory, store: Storage) -> None:
+    if cb.message is None:
+        await cb.answer()
+        return
+    chat_id = cb.message.chat.id
+    if cb.from_user.id not in await get_admins(bot, mem, chat_id):
+        await cb.answer(texts.GUARD_ADMINS_ONLY, show_alert=True)
+        return
+    s = store.get(chat_id)
+    action = cb.data[2:]
+    if action == "back":
+        text, markup = await status_view(bot, mem, store, chat_id)
+    else:
+        if action.startswith("t:"):
+            name = action[2:]
+            if name not in {n for n, _, _ in GUARD_OPTIONS}:
+                await cb.answer()
+                return
+            setattr(s, name, not getattr(s, name))
+            store.save(chat_id, s)
+        text, markup = guard_view(s)
+    await cb.answer()
+    try:
+        await cb.message.edit_text(text, reply_markup=markup)
+    except TelegramAPIError:
+        pass
 
 
 def unban_view(mem: Memory, chat_id: int):
@@ -414,8 +480,14 @@ async def check_message(
     is_spam = spam.is_spam(text, settings.words)
 
     if mem.is_verified(key):
-        if is_spam and await safe_delete(bot, chat_id, message.message_id):
+        on_probation = settings.probation and mem.on_probation(key)
+        if not (is_spam or (on_probation and protect.has_link(message))):
+            return
+        if await safe_delete(bot, chat_id, message.message_id):
             stats.deleted += 1
+        if on_probation:  # только что прошёл капчу и сразу шлёт ссылки или спам — бот
+            stats.failed += 1
+            await ban_forever(bot, mem, chat_id, user.id, user.first_name)
         return
 
     # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.
@@ -440,7 +512,28 @@ async def check_message(
         stats.failed += 1
         await ban_forever(bot, mem, chat_id, user.id, user.first_name)
         return
-    await send_captcha(message, bot, cfg, mem, key)
+
+    # Вопрос задаём после проверок CAS и профиля. Pending создаём сразу, чтобы следующие
+    # сообщения (альбом, «ау?») встали в очередь, а не запустили вторую капчу.
+    pending = Pending(messages=[message])
+    mem.pending[key] = pending
+    if await is_known_spammer(bot, user, settings):
+        if mem.pending.get(key) is pending:
+            mem.pending.pop(key)
+            stats.failed += 1
+            await ban_forever(bot, mem, chat_id, user.id, user.first_name)
+        return
+    if mem.pending.get(key) is pending:  # пока проверяли, могли забанить за спам
+        await send_captcha(message, bot, cfg, mem, key, pending)
+
+
+async def is_known_spammer(bot: Bot, user: User, settings: ChatSettings) -> bool:
+    checks = []
+    if settings.cas:
+        checks.append(protect.cas_banned(user.id))
+    if settings.profile:
+        checks.append(protect.profile_is_spam(bot, user, settings.words))
+    return any(await asyncio.gather(*checks)) if checks else False
 
 
 # ---------- бота добавили / удалили / поменяли права ----------
