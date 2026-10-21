@@ -119,9 +119,10 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.session = FakeSession()
         self.bot = Bot("42:TEST", session=self.session)
-        self.mem = Memory()
+        self.store = Storage(f"{self.tmp.name}/z.db")
+        self.mem = Memory(self.store)
         self.cfg = Config(token="x", captcha_timeout=60, fail_ban_minutes=15, db_path="")
-        self.dp = Dispatcher(cfg=self.cfg, mem=self.mem, store=Storage(f"{self.tmp.name}/z.db"))
+        self.dp = Dispatcher(cfg=self.cfg, mem=self.mem, store=self.store)
         self.dp.include_router(router)
         self.cas = mock.patch.object(protect, "cas_banned", mock.AsyncMock(return_value=False))
         self.cas_banned = self.cas.start()
@@ -464,6 +465,22 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
         # настройка пережила перезапуск
         self.assertFalse(Storage(f"{self.tmp.name}/z.db").get(GROUP).cas)
+
+    async def test_verified_survives_restart(self):
+        await self.pass_captcha()
+        await self.feed(comment("Привет", user_id=30))
+        p = self.mem.pending[(GROUP, 30)]
+        p.sent_at -= 10
+        await self.feed(press(30, f"z:30:{p.correct}", p.message_id))
+        self.mem.unverify((GROUP, 30))  # забанили — проверку надо проходить заново
+
+        after = Memory(Storage(f"{self.tmp.name}/z.db"))  # бот перезапустился
+        self.assertTrue(after.is_verified((GROUP, USER)))
+        self.assertTrue(after.on_probation((GROUP, USER)))  # испытательный срок тоже помнит
+        self.assertFalse(after.is_verified((GROUP, 30)))
+
+        self.store.delete(GROUP)  # бота убрали из группы
+        self.assertFalse(Memory(Storage(f"{self.tmp.name}/z.db")).is_verified((GROUP, USER)))
 
 
 if __name__ == "__main__":

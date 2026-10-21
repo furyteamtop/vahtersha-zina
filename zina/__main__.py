@@ -21,7 +21,8 @@ async def main() -> None:
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
 
     bot = Bot(cfg.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
-    dp = Dispatcher(cfg=cfg, mem=Memory(), store=Storage(cfg.db_path))
+    store = Storage(cfg.db_path)
+    dp = Dispatcher(cfg=cfg, mem=Memory(store), store=store)
     dp.include_router(poster_router)  # раньше основного: его шаги в личке важнее общего ответа
     dp.include_router(router)
 

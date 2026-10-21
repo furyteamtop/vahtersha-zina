@@ -1,15 +1,17 @@
 """Хранилище.
 
-На диск пишутся ТОЛЬКО настройки, которые админ поменял сам:
+На диск пишутся:
 - для группы: id, список стоп-слов, флаг «удалять комментарии от имени каналов»
   и переключатели защиты;
-- для канала: id, подпись к постам, кнопки-ссылки и флаг автоподписи.
-Никаких данных о пользователях и сообщениях здесь нет.
+- для канала: id, подпись к постам, кнопки-ссылки и флаг автоподписи;
+- кто прошёл проверку: пары (id группы, id пользователя) и конец испытательного
+  срока — чтобы после перезапуска бота людей не спрашивали заново.
+  Ни имён, ни юзернеймов, ни сообщений здесь нет.
 
-Всё про пользователей (кто прошёл проверку, кто сейчас проходит и его
-комментарий, ждущий проверки, комментарий со ссылкой на модерации, черновик
-поста) живёт только в оперативной памяти и исчезает после ответа на вопрос /
-решения админа / публикации или при перезапуске бота.
+Остальное про пользователей (кто сейчас проходит проверку и его комментарий,
+комментарий со ссылкой на модерации, черновик поста) живёт только в оперативной
+памяти и исчезает после ответа на вопрос / решения админа / публикации или при
+перезапуске бота.
 """
 
 from __future__ import annotations
@@ -79,6 +81,13 @@ class Storage:
             self._db.execute("ALTER TABLE channels ADD COLUMN comments INTEGER NOT NULL DEFAULT 1")
         except sqlite3.OperationalError:
             pass
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS verified ("
+            " chat_id INTEGER NOT NULL,"
+            " user_id INTEGER NOT NULL,"
+            " probation REAL NOT NULL DEFAULT 0,"  # до какого времени испытательный срок (time.time), 0 — нет
+            " PRIMARY KEY (chat_id, user_id))"
+        )
         self._db.commit()
         self._cache: Dict[int, ChatSettings] = {}
         self._channels: Dict[int, ChannelSettings] = {}
@@ -133,6 +142,23 @@ class Storage:
     def delete(self, chat_id: int) -> None:
         self._cache.pop(chat_id, None)
         self._db.execute("DELETE FROM chats WHERE chat_id = ?", (chat_id,))
+        self._db.execute("DELETE FROM verified WHERE chat_id = ?", (chat_id,))
+        self._db.commit()
+
+    # ---- кто прошёл проверку ----
+
+    def load_verified(self) -> List[Tuple[int, int, float]]:
+        """(чат, пользователь, конец испытательного срока) — от давних к недавним."""
+        return self._db.execute("SELECT chat_id, user_id, probation FROM verified ORDER BY rowid").fetchall()
+
+    def save_verified(self, key: Key, probation: float = 0.0) -> None:
+        # REPLACE даёт строке новый rowid — так порядок строк остаётся «от давних к недавним»
+        self._db.execute("INSERT OR REPLACE INTO verified (chat_id, user_id, probation) VALUES (?, ?, ?)",
+                         (*key, probation))
+        self._db.commit()
+
+    def drop_verified(self, keys: List[Key]) -> None:
+        self._db.executemany("DELETE FROM verified WHERE chat_id = ? AND user_id = ?", keys)
         self._db.commit()
 
 
@@ -172,14 +198,21 @@ class ChatStats:
 
 
 class Memory:
-    """Состояние в оперативной памяти. На диск не попадает."""
+    """Состояние в оперативной памяти. Кто прошёл проверку — ещё и на диске (через store)."""
 
     VERIFIED_LIMIT = 200_000
     CACHE_TTL = 600
 
-    def __init__(self) -> None:
+    def __init__(self, store: Optional[Storage] = None) -> None:
+        self._store = store
         self.verified: Dict[Key, None] = {}  # dict как упорядоченное множество
         self.probation: Dict[Key, float] = {}  # прошёл проверку недавно: до какого времени испытательный срок
+        if store is not None:
+            now = time.time()
+            for chat_id, user_id, until in store.load_verified():
+                self.verified[(chat_id, user_id)] = None
+                if until > now:
+                    self.probation[(chat_id, user_id)] = until
         self.reviews: Dict[str, Review] = {}  # комментарии со ссылками на модерации
         self._review_ids = itertools.count(1)
         self.pending: Dict[Key, Pending] = {}
@@ -209,23 +242,32 @@ class Memory:
     def is_verified(self, key: Key) -> bool:
         return key in self.verified
 
-    def verify(self, key: Key) -> None:
+    def verify(self, key: Key, probation_seconds: int = 0) -> None:
         self.verified.pop(key, None)
         self.verified[key] = None
-        if len(self.verified) > self.VERIFIED_LIMIT:
-            for old in list(self.verified)[: self.VERIFIED_LIMIT // 10]:
-                del self.verified[old]
-
-    def unverify(self, key: Key) -> None:
-        self.verified.pop(key, None)
-        self.probation.pop(key, None)
-
-    def start_probation(self, key: Key, seconds: int) -> None:
         now = time.time()
         if len(self.probation) > 10_000:
             for old in [k for k, until in self.probation.items() if until <= now]:
                 del self.probation[old]
-        self.probation[key] = now + seconds
+        if probation_seconds:
+            self.probation[key] = now + probation_seconds
+        else:  # админ поручился или испытательный срок выключен
+            self.probation.pop(key, None)
+        if self._store is not None:
+            self._store.save_verified(key, self.probation.get(key, 0.0))
+        if len(self.verified) > self.VERIFIED_LIMIT:
+            old = list(self.verified)[: self.VERIFIED_LIMIT // 10]
+            for k in old:
+                del self.verified[k]
+                self.probation.pop(k, None)
+            if self._store is not None:
+                self._store.drop_verified(old)
+
+    def unverify(self, key: Key) -> None:
+        self.verified.pop(key, None)
+        self.probation.pop(key, None)
+        if self._store is not None:
+            self._store.drop_verified([key])
 
     def on_probation(self, key: Key) -> bool:
         until = self.probation.get(key)
@@ -283,7 +325,7 @@ class Memory:
     def set_linked(self, chat_id: int, linked: Optional[int]) -> None:
         self._linked[chat_id] = (time.monotonic() + self.CACHE_TTL, linked)
 
-    def forget_chat(self, chat_id: int) -> None:
+    def forget_chat(self, chat_id: int) -> None:  # с диска запись стирает store.delete
         for key in [k for k in self.verified if k[0] == chat_id]:
             del self.verified[key]
         for key in [k for k in self.probation if k[0] == chat_id]:

@@ -243,11 +243,10 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
     settings = store.get(chat_id)
     too_fast = settings.speed and time.monotonic() - pending.sent_at < MIN_ANSWER_SECONDS
     if answer == pending.correct and not too_fast:
-        mem.verify(key)
+        mem.verify(key, PROBATION_SECONDS if settings.probation else 0)
         mem.stat(chat_id).passed += 1
         held, links = pending.messages, []
         if settings.probation:
-            mem.start_probation(key, PROBATION_SECONDS)
             held = [m for m in pending.messages if not protect.has_link(m)]
             links = [m for m in pending.messages if protect.has_link(m)]
         await safe_delete(bot, chat_id, cb.message.message_id)
@@ -336,8 +335,7 @@ async def on_review(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
     key = (review.chat_id, review.user.id)
     admin = html.escape(cb.from_user.first_name)
     if action == "ok":
-        mem.verify(key)
-        mem.probation.pop(key, None)  # админ поручился — дальше ссылки можно
+        mem.verify(key)  # без испытательного срока: админ поручился — дальше ссылки можно
         published = await republish(bot, review.chat_id, review.user, review.messages)
         verdict = texts.REVIEW_APPROVED if published else texts.REVIEW_APPROVED_RESEND
         await cb.answer("Пустила 🙂" if published else "Пустила, но опубликовать не вышло.")
