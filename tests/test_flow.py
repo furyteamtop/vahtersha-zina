@@ -215,6 +215,26 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(comment("заходите ко мне", sender_chat=ALIEN_CHANNEL))
         self.assertEqual(len(self.session.of(DeleteMessage)), 1)
 
+    async def test_old_button_does_not_consume_current_captcha(self):
+        await self.feed(comment("Привет"))
+        p = self.captcha()
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id - 1))
+        self.assertIs(self.captcha(), p)
+        await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+        self.assertTrue(self.mem.is_verified((GROUP, USER)))
+
+    async def test_admin_commands_refresh_permissions(self):
+        self.mem.set_admins(GROUP, {USER})
+        await self.feed(comment("/addword казино", user_id=USER))
+        self.assertEqual(self.dp["store"].get(GROUP).words, [])
+
+    async def test_unban_refreshes_permissions(self):
+        self.mem.set_admins(GROUP, {USER})
+        self.mem.record_ban(GROUP, 30, "Вася", None)
+        await self.feed(press(USER, "u:30", 555))
+        self.assertEqual(self.session.of(UnbanChatMember), [])
+        self.assertIn(30, self.mem.active_bans(GROUP))
+
     async def test_admin_adds_custom_word(self):
         await self.feed(comment("/addword казино, ставки", user_id=ADMIN))
         self.assertEqual(self.dp["store"].get(GROUP).words, ["казино", "ставки"])
