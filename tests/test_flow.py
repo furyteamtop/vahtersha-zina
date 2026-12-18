@@ -235,6 +235,20 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.of(UnbanChatMember), [])
         self.assertIn(30, self.mem.active_bans(GROUP))
 
+    async def test_guard_menu_refreshes_permissions(self):
+        self.mem.set_admins(GROUP, {USER})
+        await self.feed(press(USER, "g:t:cas", 555))
+        self.assertTrue(self.dp["store"].get(GROUP).cas)
+
+    async def test_review_refreshes_permissions(self):
+        await self.pass_captcha()
+        await self.feed(comment("смотри t.me/my_channel", entities=[{"type": "url", "offset": 7, "length": 15}]))
+        ban = self.dm()[-1].reply_markup.inline_keyboard[0][1].callback_data
+        self.mem.set_admins(GROUP, {USER})
+        await self.feed(press(USER, ban, 555))
+        self.assertEqual(self.session.of(BanChatMember), [])
+        self.assertEqual(len(self.mem.reviews), 1)
+
     async def test_admin_adds_custom_word(self):
         await self.feed(comment("/addword казино, ставки", user_id=ADMIN))
         self.assertEqual(self.dp["store"].get(GROUP).words, ["казино", "ставки"])

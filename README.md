@@ -99,6 +99,8 @@
 
 ### 2. Запустить
 
+Нужен Python 3.11 или новее (`python3 --version`).
+
 ```bash
 git clone https://github.com/furyteamtop/vahtersha-zina.git
 cd vahtersha-zina

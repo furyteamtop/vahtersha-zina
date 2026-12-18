@@ -324,7 +324,7 @@ async def on_review(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
     if review is None:
         await cb.answer(texts.REVIEW_GONE, show_alert=True)
         return
-    if cb.from_user.id not in await get_admins(bot, mem, review.chat_id):
+    if cb.from_user.id not in await get_admins(bot, mem, review.chat_id, fresh=True):
         await cb.answer(texts.REVIEW_ADMINS_ONLY, show_alert=True)
         return
     if action == "show":
@@ -414,7 +414,7 @@ async def on_guard_menu(cb: CallbackQuery, bot: Bot, mem: Memory, store: Storage
         await cb.answer()
         return
     chat_id = cb.message.chat.id
-    if cb.from_user.id not in await get_admins(bot, mem, chat_id):
+    if cb.from_user.id not in await get_admins(bot, mem, chat_id, fresh=True):
         await cb.answer(texts.GUARD_ADMINS_ONLY, show_alert=True)
         return
     s = store.get(chat_id)
