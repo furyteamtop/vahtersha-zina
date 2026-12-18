@@ -14,6 +14,7 @@ class Config:
     captcha_timeout: int  # сколько секунд даётся на ответ
     fail_ban_minutes: int  # бан за неверный ответ / молчание (0 — не банить)
     db_path: str  # где хранить настройки чатов
+    private_group_id: int | None = None  # одна группа, управление только в личке
 
 
 def _load_dotenv(path: Path) -> None:
@@ -44,8 +45,12 @@ def load_config() -> Config:
             "BOT_TOKEN в .env не похож на токен. Он выглядит так: 1234567890:AAH... "
             "— скопируйте его из @BotFather целиком."
         )
+    group = os.getenv('PRIVATE_GROUP_ID', '').strip()
+    if group and not re.fullmatch(r'-[1-9][0-9]*', group):
+        raise SystemExit('PRIVATE_GROUP_ID должен быть отрицательным ID группы')
     return Config(
         token=token,
+        private_group_id=int(group) if group else None,
         captcha_timeout=max(30, _int("CAPTCHA_TIMEOUT", 120)),
         fail_ban_minutes=max(0, _int("FAIL_BAN_MINUTES", 15)),
         db_path=os.environ.get("DB_PATH", "data/zina.db"),
