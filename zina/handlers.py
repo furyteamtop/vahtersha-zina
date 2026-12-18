@@ -45,14 +45,14 @@ async def safe_delete(bot: Bot, chat_id: int, message_id: Optional[int]) -> bool
         return False
 
 
-async def get_admins(bot: Bot, mem: Memory, chat_id: int) -> Set[int]:
-    admins = mem.cached_admins(chat_id)
+async def get_admins(bot: Bot, mem: Memory, chat_id: int, *, fresh: bool = False) -> Set[int]:
+    admins = None if fresh else mem.cached_admins(chat_id)
     if admins is None:
         try:
             members = await bot.get_chat_administrators(chat_id)
             admins = {m.user.id for m in members}
         except TelegramAPIError:
-            admins = set()
+            return set()
         mem.set_admins(chat_id, admins)
     return admins
 
@@ -77,7 +77,7 @@ async def is_admin_message(message: Message, bot: Bot, mem: Memory) -> bool:
         )
     if message.from_user is None:
         return False
-    return message.from_user.id in await get_admins(bot, mem, message.chat.id)
+    return message.from_user.id in await get_admins(bot, mem, message.chat.id, fresh=True)
 
 
 class IsAdmin(Filter):
@@ -207,6 +207,9 @@ async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key
         log.warning("Не удалось отправить капчу: %s", e.message)
         mem.pending.pop(key, None)
         return
+    if mem.pending.get(key) is not pending:
+        await safe_delete(bot, message.chat.id, sent.message_id)
+        return
     pending.message_id = sent.message_id
     pending.task = asyncio.create_task(expire_captcha(bot, cfg, mem, key))
 
@@ -228,11 +231,12 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
     chat_id = cb.message.chat.id
     key = (chat_id, user_id)
-    pending = mem.pending.pop(key, None)
-    if pending is None:
+    pending = mem.pending.get(key)
+    if pending is None or pending.message_id != cb.message.message_id:
         await cb.answer(texts.EXPIRED, show_alert=True)
         await safe_delete(bot, chat_id, cb.message.message_id)
         return
+    del mem.pending[key]
     if pending.task:
         pending.task.cancel()
 
@@ -299,7 +303,7 @@ async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
         await cb.answer()
         return
     chat_id = cb.message.chat.id
-    if cb.from_user.id not in await get_admins(bot, mem, chat_id):
+    if cb.from_user.id not in await get_admins(bot, mem, chat_id, fresh=True):
         await cb.answer(texts.UNBAN_ADMINS_ONLY, show_alert=True)
         return
     try:
