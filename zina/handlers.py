@@ -618,12 +618,25 @@ async def check_message(
     key = (chat_id, user.id)
     is_spam = spam.is_spam(text, settings.words)
 
-    if mem.is_verified(key):
+    was_verified = mem.is_verified(key)
+    deleted = False
+    if not was_verified:
+        deleted = await safe_delete(bot, chat_id, message.message_id)
+        if deleted:
+            stats.deleted += 1
+        if edited:
+            return
+
+    # Пока Telegram удалял комментарий, пользователь мог пройти капчу.
+    # Проверяем заново до создания Pending и учитываем испытательный срок.
+    if was_verified or mem.is_verified(key):
         on_probation = settings.probation and mem.on_probation(key)
         link = on_probation and protect.has_link(message)
         if not (is_spam or link):
+            if deleted:
+                await republish(bot, chat_id, user, [message])
             return
-        if await safe_delete(bot, chat_id, message.message_id):
+        if was_verified and await safe_delete(bot, chat_id, message.message_id):
             stats.deleted += 1
         if is_spam and on_probation:  # только что прошёл капчу и сразу шлёт спам — бот
             stats.failed += 1
@@ -632,12 +645,6 @@ async def check_message(
             await hold_for_review(bot, mem, chat_id, message.chat.title, user, [message])
         return
 
-    # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.
-    # Если человек пройдёт проверку, Зина опубликует его комментарий сама.
-    if await safe_delete(bot, chat_id, message.message_id):
-        stats.deleted += 1
-    if edited:
-        return
     pending = mem.pending.get(key)
     if pending is not None:
         if is_spam:

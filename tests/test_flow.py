@@ -179,6 +179,37 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         await self.feed(comment("Горячие фото в моём профиле"))
         self.assertEqual(len(self.session.of(DeleteMessage)), deleted_before + 1)
 
+    async def pass_during_delete(self, text, deleted=True):
+        await self.feed(comment("Первый"))
+        p = self.captcha()
+        second = comment(text)
+
+        async def delete(bot, chat_id, message_id):
+            # Ответ на первую капчу приходит, пока Telegram удаляет второй комментарий.
+            if message_id == second.message.message_id:
+                await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
+                return deleted
+            return True
+
+        with mock.patch("zina.handlers.safe_delete", delete):
+            await self.feed(second)
+        self.assertNotIn((GROUP, USER), self.mem.pending)
+        self.assertEqual(self.mem.stat(GROUP).passed, 1)
+
+    async def test_pass_during_delete_republishes_without_second_captcha(self):
+        await self.pass_during_delete("Второй")
+        self.assertEqual(len(self.reposts()), 2)
+        self.assertIn("Второй", self.reposts()[1].text)
+
+    async def test_pass_during_failed_delete_does_not_duplicate_comment(self):
+        await self.pass_during_delete("Второй", deleted=False)
+        self.assertEqual(len(self.reposts()), 1)
+
+    async def test_pass_during_delete_keeps_link_on_review(self):
+        await self.pass_during_delete("https://example.com")
+        self.assertIsNotNone(self.mem.review_for((GROUP, USER)))
+        self.assertEqual(len([m for m in self.reposts() if m.chat_id == GROUP]), 1)
+
     async def test_wrong_answer_bans_temporarily(self):
         await self.feed(comment("Привет"))
         p = self.captcha()
