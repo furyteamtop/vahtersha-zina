@@ -102,14 +102,16 @@ def comment(text, user_id=USER, sender_chat=None, name="Вася", **extra):
     return Update.model_validate({"update_id": next(_update_ids), "message": msg})
 
 
-def press(user_id, data, message_id):
+def press(user_id, data, message_id, chat_id=GROUP):
+    """Нажатие кнопки. chat_id > 0 — кнопка в личке у пользователя."""
     return Update.model_validate({
         "update_id": next(_update_ids),
         "callback_query": {
             "id": str(next(_update_ids)), "chat_instance": "x", "data": data,
             "from": {"id": user_id, "is_bot": False, "first_name": "Кто-то"},
             "message": {"message_id": message_id, "date": int(time.time()),
-                        "chat": {"id": GROUP, "type": "supergroup"}, "text": "капча"},
+                        "chat": {"id": chat_id, "type": "private" if chat_id > 0 else "supergroup"},
+                        "text": "капча"},
         },
     })
 
@@ -249,6 +251,29 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.of(BanChatMember), [])
         self.assertEqual(len(self.mem.reviews), 1)
 
+    async def test_admin_command_answers_in_private(self):
+        command = comment("/words", user_id=ADMIN)
+        await self.feed(command)
+        reply = self.session.of(SendMessage)[-1]
+        self.assertEqual(reply.chat_id, ADMIN)
+        self.assertIn("Обсуждение", reply.text)  # о какой группе речь
+        deleted = self.session.of(DeleteMessage)
+        self.assertEqual([(d.chat_id, d.message_id) for d in deleted], [(GROUP, command.message.message_id)])
+
+    async def test_admin_command_in_chat_when_private_closed(self):
+        self.session.blocked.add(ADMIN)
+        await self.feed(comment("/words", user_id=ADMIN))
+        reply = self.session.of(SendMessage)[-1]
+        self.assertEqual(reply.chat_id, GROUP)
+        self.assertIn("Старт", reply.text)  # подсказка, как получать ответы в личку
+        self.assertEqual(self.session.of(DeleteMessage), [])
+
+    async def test_anonymous_admin_answered_in_chat(self):
+        await self.feed(comment("/words", sender_chat=CHANNEL))
+        reply = self.session.of(SendMessage)[-1]
+        self.assertEqual(reply.chat_id, GROUP)
+        self.assertNotIn("Старт", reply.text)  # анонимному в личку не написать — не советуем
+
     async def test_admin_adds_custom_word(self):
         await self.feed(comment("/addword казино, ставки", user_id=ADMIN))
         self.assertEqual(self.dp["store"].get(GROUP).words, ["казино", "ставки"])
@@ -323,17 +348,25 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
 
         await self.feed(comment("/unban", user_id=ADMIN))
         listing = self.session.of(SendMessage)[-1]
+        self.assertEqual(listing.chat_id, ADMIN)  # список банов — в личку админу
         button = listing.reply_markup.inline_keyboard[0][0]
         self.assertIn("Кто-то", button.text)  # имя того, кто ошибся с ответом
-        self.assertEqual(button.callback_data, f"u:{USER}")
+        self.assertEqual(button.callback_data, f"u:{GROUP}:{USER}")
 
-        await self.feed(press(USER, f"u:{USER}", 555))  # не админ — нельзя
+        await self.feed(press(USER, button.callback_data, 555, chat_id=USER))  # не админ — нельзя
         self.assertEqual(self.session.of(UnbanChatMember), [])
 
-        await self.feed(press(ADMIN, f"u:{USER}", 555))
+        await self.feed(press(ADMIN, button.callback_data, 555, chat_id=ADMIN))
         unban = self.session.of(UnbanChatMember)[0]
         self.assertEqual((unban.chat_id, unban.user_id, unban.only_if_banned), (GROUP, USER, True))
         self.assertEqual(self.mem.active_bans(GROUP), {})
+        self.assertEqual(self.session.of(EditMessageText)[-1].chat_id, ADMIN)
+
+    async def test_old_unban_button_in_group(self):
+        self.mem.record_ban(GROUP, USER, "Вася", None)
+        await self.feed(press(ADMIN, f"u:{USER}", 555))  # кнопка из списка, присланного до обновления
+        unban = self.session.of(UnbanChatMember)[0]
+        self.assertEqual((unban.chat_id, unban.user_id), (GROUP, USER))
 
     async def test_expired_bans_are_hidden(self):
         self.mem.record_ban(GROUP, USER, "Вася", int(time.time()) - 1)
@@ -484,15 +517,17 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_guard_menu_toggles(self):
         await self.feed(comment("/zina", user_id=ADMIN))
         status = self.session.of(SendMessage)[-1]
-        self.assertEqual(status.reply_markup.inline_keyboard[0][0].callback_data, "g:menu")
+        self.assertEqual(status.reply_markup.inline_keyboard[0][0].callback_data, f"g:{GROUP}:menu")
 
-        await self.feed(press(USER, "g:t:cas", 555))  # не админ
+        await self.feed(press(USER, "g:t:cas", 555))  # не админ, старая кнопка в группе
+        await self.feed(press(USER, f"g:{GROUP}:t:cas", 555, chat_id=USER))  # не админ, в личке
         self.assertTrue(self.dp["store"].get(GROUP).cas)
 
-        await self.feed(press(ADMIN, "g:menu", 555))
+        await self.feed(press(ADMIN, f"g:{GROUP}:menu", 555, chat_id=ADMIN))
         menu = self.session.of(EditMessageText)[-1]
+        self.assertEqual(menu.chat_id, ADMIN)
         self.assertIn("Защита", menu.text)
-        await self.feed(press(ADMIN, "g:t:cas", 555))
+        await self.feed(press(ADMIN, f"g:{GROUP}:t:cas", 555, chat_id=ADMIN))
         self.assertFalse(self.dp["store"].get(GROUP).cas)
         button = self.session.of(EditMessageText)[-1].reply_markup.inline_keyboard[2][0]
         self.assertTrue(button.text.startswith("⬜️"))

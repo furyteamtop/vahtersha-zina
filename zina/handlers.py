@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import time
-from typing import Optional, Set
+from typing import Optional, Set, Tuple
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
@@ -358,6 +358,50 @@ async def on_review(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
 
 
 # ---------- команды админов в группе ----------
+# Отвечаем админу в личку, чтобы участники не видели статистику, стоп-слова и список банов.
+# Кнопки несут id группы («g:-100…:menu», «u:-100…:20») и поэтому работают и из лички.
+
+def for_chat(title: Optional[str], text: str) -> str:
+    return texts.FOR_CHAT.format(chat=html.escape(title or "группа")) + text
+
+
+async def chat_title(bot: Bot, chat_id: int) -> Optional[str]:
+    try:
+        return getattr(await bot.get_chat(chat_id), "title", None)
+    except TelegramAPIError:
+        return None
+
+
+async def answer_admin(message: Message, bot: Bot, text: str, reply_markup=None) -> None:
+    """Ответ — в личку, команду из чата убираем. Не вышло (анонимный админ, не нажимал «Старт») — в чат."""
+    can_dm = message.sender_chat is None and message.from_user is not None
+    if can_dm:
+        try:
+            await bot.send_message(message.from_user.id, for_chat(message.chat.title, text), reply_markup=reply_markup)
+        except TelegramAPIError:
+            pass
+        else:
+            await safe_delete(bot, message.chat.id, message.message_id)
+            return
+    await message.reply(text + texts.ADMIN_DM_HINT if can_dm else text, reply_markup=reply_markup)
+
+
+async def edit_admin_view(cb: CallbackQuery, bot: Bot, chat_id: int, text: str, reply_markup) -> None:
+    if cb.message.chat.id != chat_id:  # в личке — напоминаем, о какой группе речь
+        text = for_chat(await chat_title(bot, chat_id), text)
+    try:
+        await cb.message.edit_text(text, reply_markup=reply_markup)
+    except TelegramAPIError:
+        pass
+
+
+def button_chat(cb: CallbackQuery, rest: str) -> Tuple[int, str]:
+    """(группа, остаток данных кнопки). У старых кнопок id группы нет — тогда это чат с кнопкой."""
+    head, _, tail = rest.partition(":")
+    if head.lstrip("-").isdigit():
+        return int(head), tail
+    return cb.message.chat.id, rest
+
 
 async def status_view(bot: Bot, mem: Memory, store: Storage, chat_id: int):
     s = store.get(chat_id)
@@ -379,14 +423,16 @@ async def status_view(bot: Bot, mem: Memory, store: Storage, chat_id: int):
         passed=st.passed,
         failed=st.failed,
     )
-    markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛡 Защита", callback_data="g:menu")]])
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🛡 Защита", callback_data=f"g:{chat_id}:menu")]]
+    )
     return text, markup
 
 
 @router.message(GROUPS, Command("zina", "start", "help"), IsAdmin())
 async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) -> None:
     text, markup = await status_view(bot, mem, store, message.chat.id)
-    await message.reply(text, reply_markup=markup)
+    await answer_admin(message, bot, text, markup)
 
 
 # поле ChatSettings, короткое название, кнопка
@@ -399,12 +445,13 @@ GUARD_OPTIONS = [
 ]
 
 
-def guard_view(s: ChatSettings):
+def guard_view(s: ChatSettings, chat_id: int):
     rows = [
-        [InlineKeyboardButton(text=f"{'✅' if getattr(s, name) else '⬜️'} {button}", callback_data=f"g:t:{name}")]
+        [InlineKeyboardButton(text=f"{'✅' if getattr(s, name) else '⬜️'} {button}",
+                              callback_data=f"g:{chat_id}:t:{name}")]
         for name, _, button in GUARD_OPTIONS
     ]
-    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="g:back")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"g:{chat_id}:back")])
     return texts.GUARD_MENU.format(seconds=round(MIN_ANSWER_SECONDS)), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -413,12 +460,11 @@ async def on_guard_menu(cb: CallbackQuery, bot: Bot, mem: Memory, store: Storage
     if cb.message is None:
         await cb.answer()
         return
-    chat_id = cb.message.chat.id
+    chat_id, action = button_chat(cb, cb.data[2:])
     if cb.from_user.id not in await get_admins(bot, mem, chat_id, fresh=True):
         await cb.answer(texts.GUARD_ADMINS_ONLY, show_alert=True)
         return
     s = store.get(chat_id)
-    action = cb.data[2:]
     if action == "back":
         text, markup = await status_view(bot, mem, store, chat_id)
     else:
@@ -429,12 +475,9 @@ async def on_guard_menu(cb: CallbackQuery, bot: Bot, mem: Memory, store: Storage
                 return
             setattr(s, name, not getattr(s, name))
             store.save(chat_id, s)
-        text, markup = guard_view(s)
+        text, markup = guard_view(s, chat_id)
     await cb.answer()
-    try:
-        await cb.message.edit_text(text, reply_markup=markup)
-    except TelegramAPIError:
-        pass
+    await edit_admin_view(cb, bot, chat_id, text, markup)
 
 
 def unban_view(mem: Memory, chat_id: int):
@@ -444,14 +487,14 @@ def unban_view(mem: Memory, chat_id: int):
     rows = []
     for user_id, (name, until) in reversed(list(bans.items())):
         when = "навсегда" if until is None else "до " + time.strftime("%H:%M", time.localtime(until))
-        rows.append([InlineKeyboardButton(text=f"🔓 {name[:30]} ({when})", callback_data=f"u:{user_id}")])
+        rows.append([InlineKeyboardButton(text=f"🔓 {name[:30]} ({when})", callback_data=f"u:{chat_id}:{user_id}")])
     return texts.UNBAN_LIST, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.message(GROUPS, Command("unban"), IsAdmin())
-async def cmd_unban(message: Message, mem: Memory) -> None:
+async def cmd_unban(message: Message, bot: Bot, mem: Memory) -> None:
     text, markup = unban_view(mem, message.chat.id)
-    await message.reply(text, reply_markup=markup)
+    await answer_admin(message, bot, text, markup)
 
 
 @router.callback_query(F.data.startswith("u:"))
@@ -459,12 +502,14 @@ async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
     if cb.message is None:
         await cb.answer()
         return
-    chat_id = cb.message.chat.id
+    chat_id, rest = button_chat(cb, cb.data[2:])
+    if not rest:  # старая кнопка «u:<пользователь>» — без id группы
+        chat_id, rest = cb.message.chat.id, cb.data[2:]
     if cb.from_user.id not in await get_admins(bot, mem, chat_id, fresh=True):
         await cb.answer(texts.UNBAN_ADMINS_ONLY, show_alert=True)
         return
     try:
-        user_id = int(cb.data.split(":")[1])
+        user_id = int(rest)
         await bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
     except (ValueError, TelegramAPIError):
         await cb.answer(texts.UNBAN_FAILED, show_alert=True)
@@ -472,48 +517,47 @@ async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
     name = mem.forget_ban(chat_id, user_id)
     await cb.answer(f"{name or 'Человек'} снова может писать 🙂")
     text, markup = unban_view(mem, chat_id)
-    try:
-        await cb.message.edit_text(text, reply_markup=markup)
-    except TelegramAPIError:
-        pass
+    await edit_admin_view(cb, bot, chat_id, text, markup)
 
 
 @router.message(GROUPS, Command("addword"), IsAdmin())
-async def cmd_addword(message: Message, command: CommandObject, store: Storage) -> None:
+async def cmd_addword(message: Message, bot: Bot, command: CommandObject, store: Storage) -> None:
     new = [w.strip().lower() for w in (command.args or "").split(",") if w.strip()]
     if not new:
-        await message.reply("Напишите так: <code>/addword казино, ставки</code>")
+        await answer_admin(message, bot, "Напишите так: <code>/addword казино, ставки</code>")
         return
     s = store.get(message.chat.id)
     s.words = sorted(set(s.words) | set(new))
     store.save(message.chat.id, s)
-    await message.reply(f"Записала. Стоп-слов теперь: {len(s.words)}.")
+    await answer_admin(message, bot, f"Записала. Стоп-слов теперь: {len(s.words)}.")
 
 
 @router.message(GROUPS, Command("delword"), IsAdmin())
-async def cmd_delword(message: Message, command: CommandObject, store: Storage) -> None:
+async def cmd_delword(message: Message, bot: Bot, command: CommandObject, store: Storage) -> None:
     gone = {w.strip().lower() for w in (command.args or "").split(",") if w.strip()}
     s = store.get(message.chat.id)
     s.words = [w for w in s.words if w not in gone]
     store.save(message.chat.id, s)
-    await message.reply(f"Вычеркнула. Стоп-слов осталось: {len(s.words)}.")
+    await answer_admin(message, bot, f"Вычеркнула. Стоп-слов осталось: {len(s.words)}.")
 
 
 @router.message(GROUPS, Command("words"), IsAdmin())
-async def cmd_words(message: Message, store: Storage) -> None:
+async def cmd_words(message: Message, bot: Bot, store: Storage) -> None:
     words = store.get(message.chat.id).words
     if not words:
-        await message.reply("Своих стоп-слов нет — работаю по встроенному списку.")
+        await answer_admin(message, bot, "Своих стоп-слов нет — работаю по встроенному списку.")
         return
     listing = ", ".join(f"<code>{w}</code>" for w in words)
-    await message.reply(f"Стоп-слова этого чата: {listing}")
+    await answer_admin(message, bot, f"Стоп-слова: {listing}")
 
 
 @router.message(GROUPS, Command("channels"), IsAdmin())
-async def cmd_channels(message: Message, command: CommandObject, store: Storage) -> None:
+async def cmd_channels(message: Message, bot: Bot, command: CommandObject, store: Storage) -> None:
     arg = (command.args or "").strip().lower()
     if arg not in ("on", "off"):
-        await message.reply(
+        await answer_admin(
+            message,
+            bot,
             "<code>/channels on</code> — удалять комментарии от имени чужих каналов\n"
             "<code>/channels off</code> — пропускать их (спам-фильтр всё равно работает)"
         )
@@ -521,7 +565,7 @@ async def cmd_channels(message: Message, command: CommandObject, store: Storage)
     s = store.get(message.chat.id)
     s.block_channels = arg == "on"
     store.save(message.chat.id, s)
-    await message.reply("Каналы теперь не пускаю." if s.block_channels else "Каналы пускаю.")
+    await answer_admin(message, bot, "Каналы теперь не пускаю." if s.block_channels else "Каналы пускаю.")
 
 
 # ---------- охрана ----------
